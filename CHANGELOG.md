@@ -4,9 +4,12 @@
 
 ### Added
 - Added `displayFilename` to optionally show the G-code file name alongside the job name.
+- Added a live printer camera feed below the filename line, with P1/A1 TLS camera support and X1 RTSPS support.
 - Added browser-console logging for connection and printer status changes.
 
 ### Fixed
+- Fixed camera TLS startup for printers configured by IP address.
+- Fixed a camera startup crash caused by an invalid protocol normalization method.
 - Prevented undefined or placeholder job names from appearing for A1 printers.
 - Kept job and G-code file metadata available across incremental printer status updates.
 - Improved progress, toast, and overlay handling, including dynamic toast durations and reliable toast close behavior.

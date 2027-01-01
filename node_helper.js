@@ -6,6 +6,9 @@
 */
 const NodeHelper = require("node_helper");
 const mqtt = require("mqtt");
+const tls = require("tls");
+const http = require("http");
+const { spawn } = require("child_process");
 
 // ---------- helpers ----------
 const lower = (x) => (x ?? "").toString().toLowerCase();
@@ -252,6 +255,12 @@ module.exports = NodeHelper.create({
     this._lastReconnectAt = 0;
     this._lastSubscribeAt = 0;
     this._lastFullStatusReqAt = 0;
+    this._cameraServer = null;
+    this._cameraClients = new Set();
+    this._cameraSocket = null;
+    this._cameraProcess = null;
+    this._cameraLatest = null;
+    this._cameraFrameCount = 0;
 
     console.log("[MMM-BambuLabNotify] node_helper started");
   },
@@ -266,6 +275,10 @@ module.exports = NodeHelper.create({
       password: "",
       serial: "",
       printerName: "BambuLab Printer",
+      cameraEnabled: true,
+      cameraUrl: "",
+      cameraProtocol: "auto",
+      cameraProxyPort: 8765,
       subscribeMode: "report",
       toastDurationMs: 60000,
       showOnStart: true,
@@ -293,6 +306,8 @@ module.exports = NodeHelper.create({
       console.error("[MMM-BambuLabNotify] Missing 'serial' in config.");
       return;
     }
+
+    this._startCameraProxy();
 
     const url = `mqtts://${this.config.host}:${this.config.port}`;
     const clientId = `mm-bambu-${Math.random().toString(16).slice(2)}`;
@@ -940,10 +955,214 @@ module.exports = NodeHelper.create({
     return template(value, values);
   },
 
+  _startCameraProxy() {
+    if (!this.config.cameraEnabled) return;
+
+    if (this.config.cameraUrl) {
+      this.sendSocketNotification("BN_CAMERA", { url: this.config.cameraUrl });
+      return;
+    }
+
+    try {
+      const protocol = String(this.config.cameraProtocol || "auto").toLowerCase();
+      this._startCameraHttpServer();
+
+      if (protocol === "jpeg" || protocol === "6000") {
+        this._startTlsCamera();
+      } else if (protocol === "rtsp" || protocol === "322") {
+        this._startRtspCamera();
+      } else {
+        this._cameraFrameCount = 0;
+        this._startTlsCamera();
+        if (this._cameraFallbackTimer) clearTimeout(this._cameraFallbackTimer);
+        this._cameraFallbackTimer = setTimeout(() => {
+          if (this._cameraFrameCount === 0) {
+            console.log("[MMM-BambuLabNotify] No frames on camera port 6000; trying RTSPS port 322.");
+            this._stopCameraSource();
+            this._startRtspCamera();
+          }
+        }, 10000);
+      }
+    } catch (err) {
+      console.error("[MMM-BambuLabNotify] Camera startup failed:", err?.message || err);
+    }
+  },
+
+  _startCameraHttpServer() {
+    if (this._cameraServer) {
+      this._sendCameraProxyUrl();
+      return;
+    }
+
+    const port = Math.max(1024, Number(this.config.cameraProxyPort) || 8765);
+    this.config.cameraProxyPort = port;
+    this._cameraServer = http.createServer((req, res) => {
+      const path = (req.url || "").split("?")[0];
+      if (!path.startsWith("/camera/")) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+
+      res.writeHead(200, {
+        "Cache-Control": "no-store, no-cache, must-revalidate",
+        "Connection": "close",
+        "Content-Type": "multipart/x-mixed-replace; boundary=--bambu-frame"
+      });
+      this._cameraClients.add(res);
+      res.on("close", () => this._cameraClients.delete(res));
+
+      if (this._cameraLatest) {
+        res.write(`--bambu-frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${this._cameraLatest.length}\r\n\r\n`);
+        res.write(this._cameraLatest);
+        res.write("\r\n");
+      }
+    });
+
+    this._cameraServer.on("error", (err) => {
+      console.error("[MMM-BambuLabNotify] Camera proxy server error:", err?.message || err);
+    });
+    this._cameraServer.listen(port, "0.0.0.0", () => {
+      console.log(`[MMM-BambuLabNotify] Camera proxy listening on port ${port}`);
+      this._sendCameraProxyUrl();
+    });
+  },
+
+  _sendCameraProxyUrl() {
+    this.sendSocketNotification("BN_CAMERA", {
+      port: this.config.cameraProxyPort,
+      path: `/camera/${encodeURIComponent(this.config.serial)}.mjpg`
+    });
+  },
+
+  _publishCameraFrame(frame) {
+    if (!frame || frame.length < 100) return;
+    this._cameraLatest = frame;
+    this._cameraFrameCount += 1;
+    if (this._cameraFrameCount === 1 && this._cameraFallbackTimer) {
+      clearTimeout(this._cameraFallbackTimer);
+      this._cameraFallbackTimer = null;
+    }
+
+    for (const client of this._cameraClients) {
+      try {
+        client.write(`--bambu-frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${frame.length}\r\n\r\n`);
+        client.write(frame);
+        client.write("\r\n");
+      } catch {
+        this._cameraClients.delete(client);
+      }
+    }
+  },
+
+  _stopCameraSource() {
+    if (this._cameraSocket) {
+      try { this._cameraSocket.destroy(); } catch {}
+      this._cameraSocket = null;
+    }
+    if (this._cameraProcess) {
+      try { this._cameraProcess.kill("SIGTERM"); } catch {}
+      this._cameraProcess = null;
+    }
+  },
+
+  _startTlsCamera() {
+    let buffer = Buffer.alloc(0);
+    const auth = Buffer.alloc(80);
+    auth.writeUInt32LE(0x40, 0);
+    auth.writeUInt32LE(0x3000, 4);
+    auth.writeUInt32LE(0, 8);
+    auth.writeUInt32LE(0, 12);
+    auth.write("bblp", 16, "ascii");
+    auth.write(this.config.password || "", 48, "ascii");
+
+    this._cameraSocket = tls.connect({
+      host: this.config.host,
+      port: 6000,
+      rejectUnauthorized: false
+    }, () => {
+      console.log("[MMM-BambuLabNotify] Connected to printer camera port 6000.");
+      this._cameraSocket.write(auth);
+    });
+
+    this._cameraSocket.on("data", (chunk) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      let start = buffer.indexOf(Buffer.from([0xff, 0xd8]));
+      if (start < 0) {
+        buffer = buffer.length > 1024 * 1024 ? buffer.slice(-1024) : buffer;
+        return;
+      }
+      if (start > 0) buffer = buffer.slice(start);
+      const endMarker = Buffer.from([0xff, 0xd9]);
+      let end = buffer.indexOf(endMarker, 2);
+      while (end >= 0) {
+        this._publishCameraFrame(buffer.slice(0, end + 2));
+        buffer = buffer.slice(end + 2);
+        start = buffer.indexOf(Buffer.from([0xff, 0xd8]));
+        if (start < 0) break;
+        if (start > 0) buffer = buffer.slice(start);
+        end = buffer.indexOf(endMarker, 2);
+      }
+    });
+    this._cameraSocket.on("error", (err) => {
+      console.error("[MMM-BambuLabNotify] Camera port 6000 error:", err?.message || err);
+    });
+  },
+
+  _startRtspCamera() {
+    const { spawn } = require("child_process");
+    const user = encodeURIComponent(this.config.user || "bblp");
+    const password = encodeURIComponent(this.config.password || "");
+    const uri = `rtsps://${user}:${password}@${this.config.host}:322/streaming/live/1`;
+
+    this._cameraProcess = spawn("ffmpeg", [
+      "-hide_banner",
+      "-loglevel", "error",
+      "-rtsp_transport", "tcp",
+      "-i", uri,
+      "-an",
+      "-vf", "fps=10",
+      "-q:v", "4",
+      "-f", "mjpeg",
+      "pipe:1"
+    ]);
+
+    let buffer = Buffer.alloc(0);
+    this._cameraProcess.stdout.on("data", (chunk) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      let start = buffer.indexOf(Buffer.from([0xff, 0xd8]));
+      if (start < 0) {
+        buffer = buffer.length > 1024 * 1024 ? buffer.slice(-1024) : buffer;
+        return;
+      }
+      if (start > 0) buffer = buffer.slice(start);
+      const endMarker = Buffer.from([0xff, 0xd9]);
+      let end = buffer.indexOf(endMarker, 2);
+      while (end >= 0) {
+        this._publishCameraFrame(buffer.slice(0, end + 2));
+        buffer = buffer.slice(end + 2);
+        start = buffer.indexOf(Buffer.from([0xff, 0xd8]));
+        if (start < 0) break;
+        if (start > 0) buffer = buffer.slice(start);
+        end = buffer.indexOf(endMarker, 2);
+      }
+    });
+    this._cameraProcess.stderr.on("data", (chunk) => {
+      const message = chunk.toString().trim();
+      if (message) console.error("[MMM-BambuLabNotify] Camera RTSPS:", message);
+    });
+    this._cameraProcess.on("error", (err) => {
+      console.error("[MMM-BambuLabNotify] Could not start FFmpeg for RTSPS camera:", err?.message || err);
+    });
+  },
+
   stop() {
     try { if (this._idleTicker) clearInterval(this._idleTicker); } catch {}
     try { if (this._postConnectTimer) clearTimeout(this._postConnectTimer); } catch {}
     try { if (this._postCancelTimer) clearTimeout(this._postCancelTimer); } catch {}
+    try { if (this._cameraSocket) this._cameraSocket.destroy(); } catch {}
+    try { if (this._cameraProcess) this._cameraProcess.kill("SIGTERM"); } catch {}
+    try { if (this._cameraServer) this._cameraServer.close(); } catch {}
     try { if (this.client) this.client.end(true); } catch {}
     console.log("[MMM-BambuLabNotify] node_helper stopped");
   }

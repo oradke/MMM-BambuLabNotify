@@ -124,6 +124,11 @@ See [CHANGELOG.md](./CHANGELOG.md) for the full list of changes in version 1.5.
 | `hideWhileOff`      | Boolean   | `false`     | Hide status when the printer is offline |
 | `hideWhileIdle`      | Boolean   | `false`    | Hide status when the printer is idle |
 | `displayFilename`   | Boolean | `true`       | Show file name in the status panel (job name is always shown).                                       |
+| `cameraEnabled`     | Boolean | `true`       | Show a live camera feed below the filename line.                                                       |
+| `cameraProtocol`    | String  | `auto`       | Camera source: `auto`, `jpeg`/`6000`, `rtsp`/`322`, or `mjpeg`.                                      |
+| `cameraUrl`         | String  | `""`         | Optional browser-accessible MJPEG URL. Overrides automatic LAN camera discovery.                       |
+| `cameraProxyPort`   | Number  | `8765`       | Local HTTP port used to proxy printer camera frames to MagicMirror.                                    |
+| `cameraWidth`       | Number  | `320`        | Maximum camera display width in pixels.                                                                |
 | `displayTemperatures` | Boolean | `true`      | Show nozzle and bed temperatures in the status panel.                                                  |
 | `displayAms`        | Boolean | `true`       | Show detected AMS filament type and color in the status panel.                                         |
 | `temperatureUnit`   | String  | `C`          | Temperature unit used in the panel. Use `"C"` for Celsius or `"F"` for Fahrenheit.                     |
@@ -149,6 +154,8 @@ See [CHANGELOG.md](./CHANGELOG.md) for the full list of changes in version 1.5.
 | `idleTimeoutMs`     | Number  | `120000`     | Auto-reset to idle if no messages received for this duration (ms).                                    |
 | `doneQuietWindowMs` | Number  | `120000`     | Suppresses ghost finish/error events if printer hasn’t been recently active (helps after reconnects). |
 | `assumeIdleAfterMs` | Number  | `8000`       | Fallback: if nothing arrives after connect, assume Idle to clear “Connecting…” state.                 |
+
+The camera is shown below the job and filename lines when the printer is active. `cameraProtocol: "auto"` tries the P1/A1 TLS JPEG camera on port 6000, then RTSPS on port 322 for X1 models. X1/X1C RTSPS requires FFmpeg on the MagicMirror host and Liveview enabled on the printer. Set `cameraUrl` to a browser-accessible MJPEG URL if you use an external camera proxy or dashboard feed.
 
 ---
 

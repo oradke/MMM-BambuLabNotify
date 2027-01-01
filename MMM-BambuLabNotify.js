@@ -44,6 +44,11 @@ Module.register("MMM-BambuLabNotify", {
     displayTemperatures: true,
     displayAms: true,
     displayFilename: true,
+    cameraEnabled: true,
+    cameraUrl: "",
+    cameraProtocol: "auto",
+    cameraWidth: 320,
+    cameraProxyPort: 8765,
     temperatureUnit: "C",
     textSize: "medium",
     progressPrecision: 0,
@@ -72,6 +77,7 @@ Module.register("MMM-BambuLabNotify", {
   start() {
     Log.info("[MMM-BambuLabNotify] start()");
     this.text = this._mergeText(BN_DEFAULT_TEXT, this.config.text);
+    this._cameraUrl = "";
     this.state = {
       percent: null,
       remaining: null,
@@ -86,6 +92,16 @@ Module.register("MMM-BambuLabNotify", {
   },
 
   socketNotificationReceived(n, payload) {
+    if (n === "BN_CAMERA") {
+      if (payload && payload.port && payload.path) {
+        this._cameraUrl = `http://${window.location.hostname}:${payload.port}${payload.path}`;
+      } else {
+        this._cameraUrl = payload && payload.url ? payload.url : "";
+      }
+      this.updateDom(0);
+      return;
+    }
+
     if (n === "BN_ALERT") {
       const p = payload || {};
       const kind = p.kind || "info";
@@ -164,6 +180,17 @@ Module.register("MMM-BambuLabNotify", {
       wrap.appendChild(gcodeFile);
     }
 
+    if (this.config.cameraEnabled && this._cameraUrl && !["offline","connecting","idle"].includes(status)) {
+      const camera = document.createElement("div");
+      camera.className = "bambu-camera";
+      const image = document.createElement("img");
+      image.src = this._cameraUrl;
+      image.alt = `${name} live camera`;
+      image.width = Math.max(160, Math.min(640, Number(this.config.cameraWidth) || 320));
+      camera.appendChild(image);
+      wrap.appendChild(camera);
+    }
+
     const hideForStatus = ["offline","connecting"].includes(status);
     const isIdle = (status === "idle");
     const shouldShowProgress = !(hideForStatus || (this.config.hideProgressWhenIdle && isIdle));
@@ -239,6 +266,14 @@ Module.register("MMM-BambuLabNotify", {
       .bambu-file {
         display:block; width:100%; max-width:100%; opacity:.94; margin-bottom:10px;
         overflow:hidden; text-overflow:ellipsis; white-space:nowrap; text-align:left;
+      }
+      .bambu-camera {
+        width:100%; margin:0 0 10px; overflow:hidden; border-radius:8px;
+        background:rgba(255,255,255,.06);
+      }
+      .bambu-camera img {
+        display:block; width:100%; height:auto; object-fit:contain;
+        border-radius:8px;
       }
       .bambu-pill {
         display:inline-flex; align-items:center; gap:6px;
